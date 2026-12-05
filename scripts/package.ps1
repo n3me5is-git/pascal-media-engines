@@ -29,6 +29,20 @@ $vc = Get-ChildItem (Join-Path $vs 'VC/Redist/MSVC') -Directory |
     Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
 if (!$vc) { throw 'Visual C++ runtime directory not found.' }
 Copy-Item -Path (Join-Path $vc.FullName 'x64/Microsoft.VC143.CRT/*.dll') -Destination $bundle
+if ($engine -eq 'ocr') {
+    $opensslInclude = Select-String -LiteralPath 'build/CMakeCache.txt' -Pattern '^OPENSSL_INCLUDE_DIR:PATH=(.+)$' |
+        Select-Object -First 1
+    if ($opensslInclude -and $opensslInclude.Matches[0].Groups[1].Value -notlike '*-NOTFOUND') {
+        $opensslRoot = Split-Path -Parent $opensslInclude.Matches[0].Groups[1].Value
+        $opensslBin = Join-Path $opensslRoot 'bin'
+        Get-ChildItem -LiteralPath $opensslBin -File -ErrorAction SilentlyContinue |
+            Where-Object Name -Match '^lib(crypto|ssl)-3(-x64)?\.dll$' |
+            Copy-Item -Destination $bundle
+        Get-ChildItem -LiteralPath $opensslRoot -File |
+            Where-Object Name -Match '^LICENSE' |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $bundle "OpenSSL-$($_.Name)") }
+    }
+}
 foreach ($name in 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll', 'cufft64_11.dll') {
     Copy-Item -LiteralPath (Join-Path $cudaBin $name) -Destination $redistributable
 }
