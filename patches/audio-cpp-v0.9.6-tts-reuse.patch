@@ -1,0 +1,223 @@
+--- a/src/community_models/zonos3/backbone.cpp
++++ b/src/community_models/zonos3/backbone.cpp
+@@ -12,6 +12,7 @@
+ #include "engine/framework/modules/norm_modules.h"
+ #include "engine/framework/modules/positional_modules.h"
+ 
++#include <cstdlib>
+ #include <ggml-backend.h>
+ 
+ #include <algorithm>
+@@ -145,7 +146,12 @@
+         }
+         step_positions_.resize(static_cast<size_t>(slots));
+         for (int b = 0; b < slots; ++b) step_positions_[static_cast<size_t>(b)] = n_past_[static_cast<size_t>(b)];
+-        set_common_inputs(graph.inputs, shape, step_ids_, step_positions_);
++        static const bool incremental_mask = [] {
++            const char * mode = std::getenv("AUDIOCPP_ZONOS3_INCREMENTAL_MASK");
++            return mode && mode[0] == '1' && mode[1] == '\0';
++        }();
++        set_common_inputs(graph.inputs, shape, step_ids_, step_positions_,
++                          incremental_mask && slots == 1 ? &graph.previous_decode_position : nullptr);
+         graph.prepared->compute();
+         read_logits(graph.logits, slots, logits);
+         for (int b = 0; b < slots; ++b) ++n_past_[static_cast<size_t>(b)];
+@@ -157,6 +163,7 @@
+         GraphShape shape;
+         GraphInputs inputs;
+         ggml_tensor * logits = nullptr;
++        int previous_decode_position = -1;
+     };
+ 
+     // Expert-cache prefill: a 256-row chunk routes more experts than the per-layer cache holds, so every MoE layer
+@@ -761,28 +768,37 @@
+     }
+ 
+     void set_common_inputs(const GraphInputs & in, const GraphShape & shape, const std::vector<int32_t> & ids,
+-                           const std::vector<int32_t> & positions) {
++                           const std::vector<int32_t> & positions, int * previous_decode_position = nullptr) {
+         const int T = shape.rows_per_slot;
+         const int N = shape.rows();
+         const int nkv = hp_.n_head_kv;
+         ggml_backend_tensor_set(in.ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+         ggml_backend_tensor_set(in.pos, positions.data(), 0, positions.size() * sizeof(int32_t));
+         kv_rows_host_.resize(static_cast<size_t>(nkv * N));
+-        mask_host_.resize(static_cast<size_t>(capacity_) * static_cast<size_t>(N));
+         auto & kv_rows = kv_rows_host_;
+-        auto & mask = mask_host_;
+         const auto zero = ggml_fp32_to_fp16(0.0f);
+-        const auto blocked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+         for (int n = 0; n < N; ++n) {
+             const int slot = shape.first_slot + n / T;
+             const int position = positions[static_cast<size_t>(n)];
+             for (int h = 0; h < nkv; ++h) kv_rows[static_cast<size_t>(n * nkv + h)] = (slot * nkv + h) * capacity_ + position;
+-            auto * row = mask.data() + static_cast<size_t>(n) * static_cast<size_t>(capacity_);
+-            std::fill(row, row + position + 1, zero);
+-            std::fill(row + position + 1, row + capacity_, blocked);
+         }
+         ggml_backend_tensor_set(in.kv_rows, kv_rows.data(), 0, kv_rows.size() * sizeof(int32_t));
+-        ggml_backend_tensor_set(in.mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
++        if (previous_decode_position && *previous_decode_position >= 0 && positions.front() == *previous_decode_position + 1) {
++            const size_t offset = static_cast<size_t>(positions.front()) * sizeof(ggml_fp16_t);
++            ggml_backend_tensor_set(in.mask, &zero, offset, sizeof(zero));
++        } else {
++            mask_host_.resize(static_cast<size_t>(capacity_) * static_cast<size_t>(N));
++            const auto blocked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
++            for (int n = 0; n < N; ++n) {
++                auto * row = mask_host_.data() + static_cast<size_t>(n) * static_cast<size_t>(capacity_);
++                std::fill(row, row + positions[static_cast<size_t>(n)] + 1, zero);
++                std::fill(row + positions[static_cast<size_t>(n)] + 1, row + capacity_, blocked);
++            }
++            ggml_backend_tensor_set(in.mask, mask_host_.data(), 0, mask_host_.size() * sizeof(ggml_fp16_t));
++        }
++        if (previous_decode_position) {
++            *previous_decode_position = positions.front();
++        }
+     }
+ 
+     void set_prefill_inputs(const GraphInputs & in, const GraphShape & shape, const Zonos3Prompt & prompt, int position) {
+--- a/src/models/voxcpm2/generator.cpp
++++ b/src/models/voxcpm2/generator.cpp
+@@ -1073,45 +1073,21 @@
+     std::copy(cond.begin(), cond.end(),
+               cond_in.begin() + static_cast<std::ptrdiff_t>(patch_elems));
+ 
+-    std::vector<float> t_span(static_cast<size_t>(timesteps + 1), 0.0F);
+-    constexpr double kHalfPi = 1.57079632679489661923;
+-    for (int64_t i = 0; i <= timesteps; ++i) {
+-      const double base =
+-          1.0 - static_cast<double>(i) / static_cast<double>(timesteps);
+-      t_span[static_cast<size_t>(i)] =
+-          static_cast<float>(base + (std::cos(kHalfPi * base) - 1.0 + base));
+-    }
+-
+-    float t = t_span.front();
+-    float dt = t_span[0] - t_span[1];
+-    const int64_t zero_init_steps =
+-        std::max<int64_t>(1, static_cast<int64_t>(t_span.size() * 0.04));
+-    for (int64_t step = 1; step < static_cast<int64_t>(t_span.size()); ++step) {
+-      std::vector<float> dphi(static_cast<size_t>(patch_elems), 0.0F);
+-      if (step > zero_init_steps) {
++    const auto &schedule = diffusion_schedule(timesteps);
++    std::vector<float> dphi(static_cast<size_t>(patch_elems), 0.0F);
++    for (const auto &step : schedule) {
++      if (step.evaluate) {
+         std::copy(x.begin(), x.end(), x_in.begin());
+         std::copy(x.begin(), x.end(),
+                   x_in.begin() + static_cast<std::ptrdiff_t>(patch_elems));
+-        const auto time_one =
+-            sinusoidal_time_embedding(t, config.dit.hidden_dim);
+-        const float dt_value = config.dit.mean_mode ? dt : 0.0F;
+-        const auto dt_one =
+-            sinusoidal_time_embedding(dt_value, config.dit.hidden_dim);
+-        std::vector<float> time_embedding(
+-            static_cast<size_t>(2 * config.dit.hidden_dim), 0.0F);
+-        std::vector<float> delta_embedding(
+-            static_cast<size_t>(2 * config.dit.hidden_dim), 0.0F);
+-        std::copy(time_one.begin(), time_one.end(), time_embedding.begin());
+-        std::copy(time_one.begin(), time_one.end(),
+-                  time_embedding.begin() +
+-                      static_cast<std::ptrdiff_t>(config.dit.hidden_dim));
+-        std::copy(dt_one.begin(), dt_one.end(), delta_embedding.begin());
+-        std::copy(dt_one.begin(), dt_one.end(),
+-                  delta_embedding.begin() +
+-                      static_cast<std::ptrdiff_t>(config.dit.hidden_dim));
+-
++        const auto uncached_time = step.time_embedding.empty()
++            ? paired_time_embedding(step.t, config.dit.hidden_dim) : std::vector<float>{};
++        const auto uncached_delta = step.delta_embedding.empty()
++            ? paired_time_embedding(config.dit.mean_mode ? step.dt : 0.0F, config.dit.hidden_dim)
++            : std::vector<float>{};
+         const auto estimator = estimator_.run(x_in, mu_in, cond_in,
+-                                              time_embedding, delta_embedding);
++            step.time_embedding.empty() ? uncached_time : step.time_embedding,
++            step.delta_embedding.empty() ? uncached_delta : step.delta_embedding);
+         const float scale = optimized_cfg_scale(estimator, patch_elems);
+         for (int64_t i = 0; i < patch_elems; ++i) {
+           const size_t index = static_cast<size_t>(i);
+@@ -1123,17 +1099,69 @@
+         }
+       }
+       for (int64_t i = 0; i < patch_elems; ++i) {
+-        x[static_cast<size_t>(i)] -= dt * dphi[static_cast<size_t>(i)];
+-      }
++        x[static_cast<size_t>(i)] -= step.dt * dphi[static_cast<size_t>(i)];
++      }
++    }
++    return channel_major_to_patch_major(x);
++  }
++
++private:
++  struct DiffusionStep {
++    float t;
++    float dt;
++    bool evaluate;
++    std::vector<float> time_embedding;
++    std::vector<float> delta_embedding;
++  };
++
++  static std::vector<float> paired_time_embedding(float t, int64_t hidden_dim) {
++    auto one = sinusoidal_time_embedding(t, hidden_dim);
++    std::vector<float> pair;
++    pair.reserve(2 * one.size());
++    pair.insert(pair.end(), one.begin(), one.end());
++    pair.insert(pair.end(), one.begin(), one.end());
++    return pair;
++  }
++
++  const std::vector<DiffusionStep> &diffusion_schedule(int64_t timesteps) {
++    if (schedule_timesteps_ == timesteps) {
++      return diffusion_schedule_;
++    }
++
++    const auto &config = weights_->assets().config.dit;
++    std::vector<float> t_span(static_cast<size_t>(timesteps + 1), 0.0F);
++    constexpr double kHalfPi = 1.57079632679489661923;
++    for (int64_t i = 0; i <= timesteps; ++i) {
++      const double base =
++          1.0 - static_cast<double>(i) / static_cast<double>(timesteps);
++      t_span[static_cast<size_t>(i)] =
++          static_cast<float>(base + (std::cos(kHalfPi * base) - 1.0 + base));
++    }
++
++    std::vector<DiffusionStep> schedule;
++    schedule.reserve(static_cast<size_t>(timesteps));
++    const int64_t zero_init_steps =
++        std::max<int64_t>(1, static_cast<int64_t>(t_span.size() * 0.04));
++    float t = t_span.front();
++    float dt = t_span[0] - t_span[1];
++    for (int64_t step = 1; step <= timesteps; ++step) {
++      DiffusionStep input{t, dt, step > zero_init_steps, {}, {}};
++      // Bound the vector cache independently of the caller's step count.
++      if (input.evaluate && timesteps <= 32) {
++        input.time_embedding = paired_time_embedding(t, config.hidden_dim);
++        input.delta_embedding = paired_time_embedding(config.mean_mode ? dt : 0.0F, config.hidden_dim);
++      }
++      schedule.push_back(std::move(input));
+       t -= dt;
+-      if (step < static_cast<int64_t>(t_span.size()) - 1) {
++      if (step < timesteps) {
+         dt = t - t_span[static_cast<size_t>(step + 1)];
+       }
+     }
+-    return channel_major_to_patch_major(x);
+-  }
+-
+-private:
++    diffusion_schedule_ = std::move(schedule);
++    schedule_timesteps_ = timesteps;
++    return diffusion_schedule_;
++  }
++
+   std::vector<float>
+   patch_major_to_channel_major(const std::vector<float> &patch) const {
+     const auto &config = weights_->assets().config;
+@@ -1175,6 +1203,8 @@
+ 
+   std::shared_ptr<const VoxCPM2WeightsRuntime> weights_;
+   VoxCPM2DiTEstimatorRuntime estimator_;
++  int64_t schedule_timesteps_ = 0;
++  std::vector<DiffusionStep> diffusion_schedule_;
+   std::string noise_file_;
+   std::vector<float> noise_values_;
+ };

@@ -1,0 +1,140 @@
+name: Build Pascal media engines
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-pascal.yml'
+      - 'patches/**'
+      - 'scripts/package.ps1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.engine }} on Windows x64 sm_61
+    runs-on: windows-2022
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: audio
+            repository: 0xShug0/audio.cpp
+            revision: 04a37f2e80ff2dbcdd84cc67848a970bd02a73e0
+          - engine: ocr
+            repository: ggml-org/llama.cpp
+            revision: cdaf1d9e8741c7e859ff88ed99d737737d3e2a64
+    env:
+      MEDIA_ENGINE: ${{ matrix.engine }}
+      UPSTREAM_REVISION: ${{ matrix.revision }}
+      CUDA_ROOT: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.revision }}
+          path: source
+          persist-credentials: false
+
+      - name: Apply the Audio.cpp patch
+        if: matrix.engine == 'audio'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git -C source apply --check ../patches/audio-cpp-v0.9.6-tts-reuse.patch
+          git -C source apply ../patches/audio-cpp-v0.9.6-tts-reuse.patch
+
+      - name: Install signed CUDA 12.4.1 toolkit
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda-12.4.1.exe'
+          curl.exe --fail --location --retry 3 'https://developer.download.nvidia.com/compute/cuda/12.4.1/local_installers/cuda_12.4.1_551.78_windows.exe' --output $installer
+          $signature = Get-AuthenticodeSignature -FilePath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'NVIDIA') {
+            throw "Unexpected CUDA installer signature: $($signature.Status)"
+          }
+          $components = @('-s', '-n', 'nvcc_12.4', 'cudart_12.4', 'cublas_12.4', 'cublas_dev_12.4', 'cufft_12.4', 'cufft_dev_12.4', 'nvml_dev_12.4', 'cuobjdump_12.4', 'cuda_profiler_api_12.4', 'thrust_12.4', 'nvrtc_12.4', 'nvrtc_dev_12.4', 'nvjitlink_12.4')
+          $setup = Start-Process -FilePath $installer -ArgumentList $components -Wait -PassThru
+          if ($setup.ExitCode -notin @(0, 3010)) { throw "CUDA installer exit code $($setup.ExitCode)" }
+          & (Join-Path $env:CUDA_ROOT 'bin\nvcc.exe') --version
+
+      - name: Configure and compile native sm_61
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_ROOT=%%I"
+          if not defined VS_ROOT exit /b 1
+          call "%VS_ROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          set "CUDA_PATH=%CUDA_ROOT%"
+          set "PATH=%CUDA_ROOT%\bin;%PATH%"
+          set "CMAKE_BASE=-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=61-real -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF"
+          if "%MEDIA_ENGINE%"=="audio" (
+            cmake -S source -B build %CMAKE_BASE% "-DCUDAToolkit_ROOT=%CUDA_ROOT%" -DENGINE_ENABLE_CUDA=ON -DENGINE_ENABLE_OPENMP=OFF -DENGINE_ENABLE_VULKAN=OFF -DENGINE_ENABLE_LLAMAFILE=ON -DENGINE_ENABLE_CUDA_GRAPHS=ON -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON -DAUDIOCPP_VERSION=0.9.6 -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF > configure.log 2>&1 || (type configure.log & exit /b 1)
+            cmake --build build --parallel 4 --target audiocpp_server audiocpp_cli ggml-cuda > compile.log 2>&1 || exit /b 1
+          ) else (
+            cmake -S source -B build %CMAKE_BASE% "-DCUDAToolkit_ROOT=%CUDA_ROOT%" -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON > configure.log 2>&1 || (type configure.log & exit /b 1)
+            cmake --build build --parallel 4 --target llama-server > compile.log 2>&1 || exit /b 1
+          )
+
+      - name: Check executable and package Windows libraries
+        shell: pwsh
+        run: ./scripts/package.ps1
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: pascal-${{ matrix.engine }}
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Retain compiler diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path compile.log) {
+            Select-String -Path compile.log -Pattern 'error |error:|FAILED:|fatal:|ninja:' |
+              Select-Object -Last 120 | ForEach-Object Line | Write-Host
+            Get-Content compile.log -Tail 30
+          }
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: failure() && hashFiles('configure.log') != ''
+        with:
+          name: diagnostics-${{ matrix.engine }}
+          path: |
+            configure.log
+            compile.log
+
+  release:
+    name: Publish candidate packages
+    needs: build
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: pascal-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create the pre-release for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="candidate-$GITHUB_RUN_ID"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease --repo "$GITHUB_REPOSITORY" \
+              --title "Windows CUDA 12.4 Pascal candidate $GITHUB_RUN_ID" \
+              --notes "Native sm_61 candidates. Extract the shared CUDA dependency ZIP alongside the engine DLLs. Source revisions and checksums are provided. Models and benchmark data are separate. See the README for smoke tests and benchmark protocol."
+          fi
