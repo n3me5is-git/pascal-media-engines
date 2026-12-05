@@ -41,20 +41,55 @@ Get-ChildItem -LiteralPath $env:CUDA_ROOT -File | Where-Object Name -Match '^(EU
     Copy-Item -Destination $redistributable
 
 $arches | Set-Content -LiteralPath (Join-Path $bundle 'cuda-architectures.txt') -Encoding utf8
+$toolset = Get-ChildItem (Join-Path $vs 'VC/Tools/MSVC') -Directory |
+    Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' -and (Test-Path (Join-Path $_.FullName 'bin/Hostx64/x64/dumpbin.exe')) } |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+if (!$toolset) { throw 'MSVC dumpbin was not found.' }
+$dumpbin = Join-Path $toolset.FullName 'bin/Hostx64/x64/dumpbin.exe'
+$driverNames = 'nvcuda.dll', 'nvml.dll'
+$systemDir = Join-Path $env:SystemRoot 'System32'
+foreach ($binary in (Get-ChildItem -LiteralPath $bundle -File | Where-Object Extension -in '.dll','.exe')) {
+    foreach ($line in (& $dumpbin /nologo /dependents $binary.FullName)) {
+        if ($line -notmatch '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') { continue }
+        $dll = $Matches[1]
+        if ($dll -in $driverNames -or $dll -match '^(api|ext)-ms-') { continue }
+        if (!(Test-Path -LiteralPath (Join-Path $bundle $dll)) -and
+            !(Test-Path -LiteralPath (Join-Path $redistributable $dll)) -and
+            !(Test-Path -LiteralPath (Join-Path $systemDir $dll))) {
+            throw "$($binary.Name) needs $dll, missing from the package and Windows."
+        }
+    }
+}
+
+$hasDriver = Test-Path -LiteralPath (Join-Path $systemDir 'nvcuda.dll')
+$validation = if ($hasDriver -or $engine -eq 'audio') {
+    'Native sm_61, PE dependencies and command-line help verified. No model was loaded.'
+} else {
+    'Native sm_61, PE dependencies and compiled OCR options verified. CUDA driver and model inference need a device smoke.'
+}
 [ordered]@{
     engine = $engine
     upstream = $env:UPSTREAM_REVISION
     recipe = $env:GITHUB_SHA
     cuda = '12.4.1'
     arch = '61-real'
+    validation = $validation
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $bundle 'build.json') -Encoding utf8
 
 $originalPath = $env:PATH
 try {
     $env:PATH = "$redistributable;$originalPath"
     if ($engine -eq 'ocr') {
-        & (Join-Path $bundle $serverName) --version
-        $helpText = & (Join-Path $bundle $serverName) --help 2>&1 | Out-String
+        $helpText = if ($hasDriver) {
+            & (Join-Path $bundle $serverName) --version | Out-Host
+            & (Join-Path $bundle $serverName) --help 2>&1 | Out-String
+        } else {
+            # The linked CUDA DLL can import nvcuda.dll from the NVIDIA driver.
+            # Inspect the compiled strings when the hosted runner has no driver.
+            $files = @(Get-Item -LiteralPath (Join-Path $bundle $serverName)) +
+                @(Get-ChildItem -LiteralPath $bundle -Filter 'llama*.dll')
+            ($files | ForEach-Object { [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($_.FullName)) }) -join "`n"
+        }
         foreach ($flag in 'draft-dspark', '--spec-draft-n-max', '--mmproj') {
             if (!$helpText.Contains($flag)) { throw "llama-server help is missing $flag" }
         }
