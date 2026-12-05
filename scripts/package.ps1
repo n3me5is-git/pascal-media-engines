@@ -24,8 +24,9 @@ if ($engine -eq 'audio') {
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-$vc = Get-ChildItem (Join-Path $vs 'VC/Redist/MSVC') -Directory | Sort-Object { [version]$_.Name } -Descending |
-    Where-Object { Test-Path (Join-Path $_.FullName 'x64/Microsoft.VC143.CRT') } | Select-Object -First 1
+$vc = Get-ChildItem (Join-Path $vs 'VC/Redist/MSVC') -Directory |
+    Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' -and (Test-Path (Join-Path $_.FullName 'x64/Microsoft.VC143.CRT')) } |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
 if (!$vc) { throw 'Visual C++ runtime directory not found.' }
 Copy-Item -Path (Join-Path $vc.FullName 'x64/Microsoft.VC143.CRT/*.dll') -Destination $bundle
 foreach ($name in 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll', 'cufft64_11.dll') {

@@ -67,6 +67,7 @@ jobs:
           & (Join-Path $env:CUDA_ROOT 'bin\nvcc.exe') --version
 
       - name: Configure and compile native sm_61
+        id: compile
         shell: cmd
         run: |
           for /f "usebackq delims=" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_ROOT=%%I"
@@ -84,6 +85,7 @@ jobs:
           )
 
       - name: Check executable and package Windows libraries
+        id: package
         shell: pwsh
         run: ./scripts/package.ps1
 
@@ -92,6 +94,17 @@ jobs:
           name: pascal-${{ matrix.engine }}
           path: dist/*
           compression-level: 0
+          if-no-files-found: error
+
+      - name: Retain compiled binaries if packaging fails
+        if: failure() && steps.compile.outcome == 'success' && steps.package.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: compiled-${{ matrix.engine }}
+          path: |
+            build/bin/*.dll
+            build/bin/llama-server.exe
+            build/bin/audiocpp_*.exe
           if-no-files-found: error
 
       - name: Retain compiler diagnostics
